@@ -6,14 +6,15 @@
 //! estimate is a weighted median of recent samples, weights halving with
 //! age, so no one bad run moves it.
 
-use crate::{pairs, protocol::Unit};
+use crate::{
+    hists::{self, Hists, Packed, histogram},
+    pairs,
+    protocol::Unit,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use arcstr::ArcStr;
 use compact_str::format_compact;
-use hdrhistogram::{
-    Histogram,
-    serialization::{Deserializer, Serializer, V2Serializer},
-};
+use hdrhistogram::{Histogram, serialization::Deserializer};
 use poolshark::local::LPooled;
 use std::{
     collections::{HashMap, VecDeque},
@@ -47,9 +48,6 @@ const SENDS_KEPT: usize = 64;
 /// Two sends make a slope for a place's µs per kB only if their kB differ
 /// by this much.
 const SLOPE_MIN_KB: f64 = 256.;
-/// A unit's histograms are halved once it has this many runs, so its
-/// peaks follow the crate as it grows.
-const HALVE_AT: u64 = 256;
 /// A sample this old, as long as the build graph keeps a node, is dropped
 /// when the table is saved.
 const KEEP_S: f64 = 60. * 86_400.;
@@ -476,11 +474,7 @@ struct Size {
 struct Record {
     runs_kept: VecDeque<RunSample>,
     sends: VecDeque<UnitSend>,
-    mem_kb: Histogram<u32>,
-    wall_ms: Histogram<u32>,
-    /// Of sent runs.
-    copy_ms: Histogram<u32>,
-    sent_kb: Histogram<u32>,
+    hists: Packed,
     /// Runs by `Origin`, never halved.
     runs: [u64; 3],
 }
@@ -490,20 +484,9 @@ impl Record {
         Self {
             runs_kept: VecDeque::new(),
             sends: VecDeque::new(),
-            mem_kb: histogram(1 << 30),
-            wall_ms: histogram(36_000_000),
-            copy_ms: histogram(36_000_000),
-            sent_kb: histogram(1 << 30),
+            hists: Hists::new().pack(),
             runs: [0; 3],
         }
-    }
-
-    fn each(&self) -> [&Histogram<u32>; 4] {
-        [&self.mem_kb, &self.wall_ms, &self.copy_ms, &self.sent_kb]
-    }
-
-    fn all(&mut self) -> [&mut Histogram<u32>; 4] {
-        [&mut self.mem_kb, &mut self.wall_ms, &mut self.copy_ms, &mut self.sent_kb]
     }
 
     /// Add a send, dropping the oldest at its place past `UNIT_SENDS_KEPT`.
@@ -519,18 +502,12 @@ impl Record {
     }
 
     fn count(&mut self, mem_kb: u64, wall_ms: u64, origin: Origin) {
-        self.mem_kb.saturating_record(mem_kb.max(1));
-        self.wall_ms.saturating_record(wall_ms.max(1));
-        if let Origin::Sent(t) = origin {
-            self.copy_ms.saturating_record(t.copy_ms.max(1));
-            self.sent_kb.saturating_record(t.sent_kb.max(1));
-        }
+        let sent = match origin {
+            Origin::Sent(t) => Some((t.copy_ms, t.sent_kb)),
+            Origin::Here | Origin::Served => None,
+        };
+        self.hists.update(|h| h.record(mem_kb, wall_ms, sent));
         self.runs[origin.index()] += 1;
-        if self.mem_kb.len() >= HALVE_AT {
-            for h in self.all() {
-                *h = halved(h);
-            }
-        }
     }
 
     /// Its size from those of its runs `counts` takes.
@@ -614,7 +591,7 @@ fn known(r: &Record, s: &Size) -> Prediction {
         front_mi: s.front_mi as u64,
         rest_mi: s.rest_mi as u64,
         width_c: (s.width * 100.) as u64,
-        mem_kb: r.mem_kb.value_at_quantile(0.9),
+        mem_kb: r.hists.typical().mem_p90_kb,
         known: true,
     }
 }
@@ -650,41 +627,16 @@ impl Global {
 
     /// The median unit, which with nothing recorded runs on one thread.
     fn prediction(&self) -> Prediction {
-        let cost_mi = hist_median(&self.cost_mi).unwrap_or(UNKNOWN_COST_MI);
-        let front_mi = cost_mi * hist_median(&self.front_pct).unwrap_or(100) / 100;
+        let cost_mi = hists::median(&self.cost_mi).unwrap_or(UNKNOWN_COST_MI);
+        let front_mi = cost_mi * hists::median(&self.front_pct).unwrap_or(100) / 100;
         Prediction {
             front_mi,
             rest_mi: cost_mi - front_mi,
-            width_c: hist_median(&self.width_c).unwrap_or(100),
-            mem_kb: hist_median(&self.mem_kb).unwrap_or(0),
+            width_c: hists::median(&self.width_c).unwrap_or(100),
+            mem_kb: hists::median(&self.mem_kb).unwrap_or(0),
             known: false,
         }
     }
-}
-
-fn hist_median(h: &Histogram<u32>) -> Option<u64> {
-    (!h.is_empty()).then(|| h.value_at_quantile(0.5))
-}
-
-fn histogram(high: u64) -> Histogram<u32> {
-    Histogram::new_with_bounds(1, high, 2).expect("histogram bounds")
-}
-
-/// `h` at half its count: half the count at or above each value, rounded
-/// up, so every quantile stays where it was, to within one run, and the
-/// highest value stays.
-fn halved(h: &Histogram<u32>) -> Histogram<u32> {
-    let mut half = Histogram::new_from(h);
-    let mut above = h.len();
-    for v in h.iter_recorded() {
-        let rest = above - u64::from(v.count_at_value());
-        let n = above.div_ceil(2) - rest.div_ceil(2);
-        if n > 0 {
-            half.record_n(v.value_iterated_to(), n as u32).expect("same bounds");
-        }
-        above = rest;
-    }
-    half
 }
 
 pub struct Stats {
@@ -901,12 +853,13 @@ impl Stats {
     pub fn units(&self) -> impl Iterator<Item = (&ArcStr, UnitInfo)> {
         self.exact.iter().filter_map(|(key, r)| {
             let s = r.size(&self.places, self.now, self.decay.half_life_s, |_| true)?;
+            let t = r.hists.typical();
             let info = UnitInfo {
                 runs: r.runs,
                 pred: known(r, &s),
-                wall_ms: hist_median(&r.wall_ms).unwrap_or(0),
-                copy_ms: hist_median(&r.copy_ms),
-                sent_kb: hist_median(&r.sent_kb),
+                wall_ms: t.wall_ms.unwrap_or(0),
+                copy_ms: t.copy_ms,
+                sent_kb: t.sent_kb,
             };
             Some((key, info))
         })
@@ -968,7 +921,7 @@ impl Stats {
         for (map, key) in [(&mut self.exact, &unit.exact), (&mut self.coarse, &unit.coarse)] {
             let r = map.entry(key.clone()).or_insert_with(Record::new);
             push(&mut r.runs_kept, sample, RUNS_KEPT);
-            r.mem_kb.saturating_record(mem_kb.max(1));
+            r.hists.update(|h| h.mem_kb.saturating_record(mem_kb.max(1)));
         }
         self.global.record(front_mi as f64, rest_mi as f64, width_c as f64 / 100., mem_kb);
         self.dirty = true;
@@ -1001,7 +954,7 @@ impl Stats {
         let mut global = Global::new();
         for r in self.exact.values() {
             if let Some(s) = r.size(&self.places, now, self.decay.half_life_s, |_| true) {
-                global.record(s.front_mi, s.rest_mi, s.width, r.mem_kb.value_at_quantile(0.9));
+                global.record(s.front_mi, s.rest_mi, s.width, r.hists.typical().mem_p90_kb);
             }
         }
         self.global = global;
@@ -1066,9 +1019,7 @@ impl Stats {
                 let key = read_key(r)?;
                 let mut rec = Record::new();
                 read(&mut rec, r, places).with_context(|| format_compact!("unit {key}"))?;
-                for h in rec.all() {
-                    *h = de.deserialize(r).map_err(|e| anyhow!("{e:?}"))?;
-                }
+                rec.hists = Hists::read(&mut *r, &mut de)?.pack();
                 for n in &mut rec.runs {
                     *n = read_u64(r)?;
                 }
@@ -1181,11 +1132,11 @@ impl Stats {
                     *n = read_u64(r)?;
                 }
                 let [cost, front, width, wall, mem, copy, sent] = old;
-                if let (Some(cost_mi), Some(width_c)) = (hist_median(&cost), hist_median(&width)) {
-                    let front_mi = hist_median(&front).unwrap_or(0).min(cost_mi);
+                if let (Some(cost_mi), Some(width_c)) = (hists::median(&cost), hists::median(&width)) {
+                    let front_mi = hists::median(&front).unwrap_or(0).min(cost_mi);
                     rec.runs_kept.push_back(seed_run(places, front_mi, cost_mi - front_mi, width_c, *now));
                 }
-                (rec.mem_kb, rec.wall_ms, rec.copy_ms, rec.sent_kb) = (mem, wall, copy, sent);
+                rec.hists = Hists { mem_kb: mem, wall_ms: wall, copy_ms: copy, sent_kb: sent }.pack();
                 map.insert(key, rec);
             }
         }
@@ -1219,7 +1170,6 @@ impl Stats {
                 }
             }
         }
-        let mut ser = V2Serializer::new();
         for map in [&self.exact, &self.coarse] {
             w.write_all(&(map.len() as u32).to_be_bytes())?;
             for (key, rec) in map.iter() {
@@ -1236,9 +1186,7 @@ impl Stats {
                     w.write_all(&s.place.0.to_be_bytes())?;
                     write_f64s(&mut w, &[s.send.at, s.send.copy_us, s.send.in_kb, s.send.out_kb])?;
                 }
-                for h in rec.each() {
-                    ser.serialize(h, &mut w).map_err(|e| anyhow!("{e:?}"))?;
-                }
+                w.write_all(rec.hists.bytes())?;
                 for n in rec.runs {
                     w.write_all(&n.to_be_bytes())?;
                 }
@@ -1354,6 +1302,7 @@ fn write_f64s(w: &mut impl Write, xs: &[f64]) -> Result<()> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use hdrhistogram::serialization::{Serializer, V2Serializer};
 
     fn unit(exact: &str, coarse: &str) -> Unit {
         let (exact, coarse) = (ArcStr::from(exact), ArcStr::from(coarse));
@@ -1698,10 +1647,7 @@ mod test {
         w.write_all(&1u32.to_be_bytes())?;
         w.write_all(&1u32.to_be_bytes())?;
         write_f64s(&mut w, &[now, 1e6, 100.])?;
-        let mut ser = V2Serializer::new();
-        for h in Record::new().each() {
-            ser.serialize(h, &mut w).unwrap();
-        }
+        w.write_all(Record::new().hists.bytes())?;
         for n in [0u64, 1, 0] {
             w.write_all(&n.to_be_bytes())?;
         }
@@ -1809,7 +1755,7 @@ mod test {
         ran(&mut s, 500_000);
         assert!(p90(&s) >= 900_000, "{}", p90(&s));
         // Four halvings on, the high runs have faded.
-        for _ in 0..4 * HALVE_AT / 2 {
+        for _ in 0..4 * hists::HALVE_AT / 2 {
             ran(&mut s, 500_000);
         }
         assert!(p90(&s) < 510_000, "{}", p90(&s));
@@ -1875,7 +1821,6 @@ mod test {
         // 0.6 s holding 4 tokens at its rate; s:1 is seed history three
         // threads wide.
         let now = now_s();
-        let mut ser = V2Serializer::new();
         w.write_all(&2u32.to_be_bytes())?;
         for (key, place, work) in [("a:1", 1u32, [400., 2400., 600_000., 2_400_000.]), ("s:1", 0, [100., 900., 1e6, 3e6])] {
             write_key(&mut w, key)?;
@@ -1885,9 +1830,7 @@ mod test {
             w.write_all(&0u32.to_be_bytes())?;
             write_f64s(&mut w, &work)?;
             w.write_all(&0u32.to_be_bytes())?;
-            for h in Record::new().each() {
-                ser.serialize(h, &mut w).unwrap();
-            }
+            w.write_all(Record::new().hists.bytes())?;
             for n in [1u64, 0, 0] {
                 w.write_all(&n.to_be_bytes())?;
             }
@@ -1933,10 +1876,7 @@ mod test {
             w.write_all(&[0u8])?;
             write_f64s(&mut w, &[now - age as f64, 2., 0., 0., 2000., 2e6, 2e6, 1., 100_000., 1.])?;
         }
-        let mut ser = V2Serializer::new();
-        for h in Record::new().each() {
-            ser.serialize(h, &mut w).unwrap();
-        }
+        w.write_all(Record::new().hists.bytes())?;
         for n in [2 * cells as u64, 0, 0] {
             w.write_all(&n.to_be_bytes())?;
         }

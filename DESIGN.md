@@ -460,6 +460,11 @@ also holds hdrhistograms (2 significant figures) of wall time, peak memory,
 and sent runs' copy time and bytes, and runs counted by where they ran and
 for whom. At 256 runs each histogram halves the count at or above each value,
 rounding up, so every quantile stays where it was and old values still fade.
+A histogram's buckets take 10 to 13 kB and a unit's runs fall in about six of
+them, so in memory a unit keeps its histograms as the table's file holds them,
+which skips empty buckets, beside the quantiles read of them (`src/hists.rs`).
+On 2026-12-23 a table of 37,124 units took 41 MB that way, and 1.9 GB with
+every bucket.
 Admission uses the unit's p90 peak. Only successful compiles are recorded. A
 sample older than about 60 days, as long as the build graph keeps a node, is
 dropped, and a unit left with none goes with it. The table (`rdstat11`)
@@ -1752,7 +1757,7 @@ Every number below is a guess. None has been tested on an idle box.
 | neighbouring CPUs split into classes above | 8% | `src/calibrate.rs:19` |
 | calibration length | 60 s | `src/config.rs:22` |
 | calibration keys per run (about 0.25 s on a P-core) | 2^15 | `src/calibrate.rs:20` |
-| halve a unit's histograms at | 256 runs | `src/stats.rs` `HALVE_AT` |
+| halve a unit's histograms at | 256 runs | `src/hists.rs` `HALVE_AT` |
 | size of a job with no history at all | 1 G instructions | `src/stats.rs` `UNKNOWN_COST_MI` |
 | a place's calibration counts as, in each load bucket | 3 s of runs | `src/stats.rs` `PRIOR_US` |
 | samples kept: a unit's runs, its sends to a place, a place's sends of a kind, a bucket's comparisons | 16, 8, 64, 32 | `src/stats.rs` `*_KEPT` |

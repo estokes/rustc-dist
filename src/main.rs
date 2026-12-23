@@ -8,6 +8,7 @@ mod config;
 mod daemon;
 mod farm;
 mod graph;
+mod hists;
 mod link;
 mod pairs;
 mod perf;
