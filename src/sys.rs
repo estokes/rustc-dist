@@ -25,16 +25,27 @@ fn nice_weight(nice: i32) -> f64 {
 }
 
 /// A block this big is mapped on its own, so freeing it gives its memory
-/// back. netidx's buffers, two or more for each connection, are at least
-/// twice it.
+/// back.
 #[cfg(target_env = "gnu")]
 const MAPPED_ALONE: libc::c_int = 4 << 20;
+
+/// Each arena keeps this much free at its top, and gives back the rest. glibc
+/// raises it from 128k as a program frees big blocks, but no longer once
+/// either limit is set, and at 128k an arena passing on file chunks faults
+/// the same memory in again for each.
+#[cfg(target_env = "gnu")]
+const KEPT_FREE: libc::c_int = 2 * MAPPED_ALONE;
 
 /// Give the memory of big blocks back as they are freed.
 pub fn return_big_blocks() -> Result<()> {
     #[cfg(target_env = "gnu")]
-    if unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, MAPPED_ALONE) } == 0 {
-        bail!("mallopt refused an mmap threshold of {MAPPED_ALONE} bytes");
+    for (limit, bytes) in [
+        (libc::M_MMAP_THRESHOLD, MAPPED_ALONE),
+        (libc::M_TRIM_THRESHOLD, KEPT_FREE),
+    ] {
+        if unsafe { libc::mallopt(limit, bytes) } == 0 {
+            bail!("mallopt refused limit {limit} at {bytes} bytes");
+        }
     }
     Ok(())
 }
