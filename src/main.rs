@@ -118,6 +118,7 @@ fn dispatch(opt: Opt) -> Result<()> {
         Opt::Daemon => {
             env_logger::Builder::from_env(env_logger::Env::new().filter_or("RUSTC_DIST_LOG", "info"))
                 .init();
+            sys::return_big_blocks()?;
             // Before the runtime starts its threads, which inherit it.
             let nice = sys::prioritize()?;
             log::info!("the daemon runs at nice {nice}, jobs at {}", sys::JOB_NICE);

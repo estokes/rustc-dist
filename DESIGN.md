@@ -1772,6 +1772,7 @@ Every number below is a guess. None has been tested on an idle box.
 | share of compressed swap predicted peaks may use beyond RAM | 50% | `src/config.rs` `compressed_swap_share` |
 | zswap compression ratio before it has stored anything | 3:1 | `src/sys.rs` `ZSWAP_RATIO` |
 | sample memory and job footprints every | 250 ms | `src/sched.rs` `MEASURE` |
+| glibc maps a block on its own, and returns it when freed, from | 4 MB | `src/sys.rs` `MAPPED_ALONE` |
 | keep graph nodes unseen for | 60 days | `src/graph.rs` `KEEP_DAYS` |
 | only send jobs predicted to take at least | 1 s | `src/sched.rs` `REMOTE_MIN_US` |
 | time moving files, before anything was sent to a place | 200 ms | `src/stats.rs` `COPY_US` |

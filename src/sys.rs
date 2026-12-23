@@ -24,6 +24,21 @@ fn nice_weight(nice: i32) -> f64 {
     NICE_WEIGHTS[(nice + 20).clamp(0, 39) as usize] as f64
 }
 
+/// A block this big is mapped on its own, so freeing it gives its memory
+/// back. netidx's buffers, two or more for each connection, are at least
+/// twice it.
+#[cfg(target_env = "gnu")]
+const MAPPED_ALONE: libc::c_int = 4 << 20;
+
+/// Give the memory of big blocks back as they are freed.
+pub fn return_big_blocks() -> Result<()> {
+    #[cfg(target_env = "gnu")]
+    if unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, MAPPED_ALONE) } == 0 {
+        bail!("mallopt refused an mmap threshold of {MAPPED_ALONE} bytes");
+    }
+    Ok(())
+}
+
 /// The calling thread's nice level.
 fn nice() -> io::Result<i32> {
     // -1 is a nice level as well as the error return.
