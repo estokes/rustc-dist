@@ -193,7 +193,7 @@ async fn join(
     for t in &installed {
         info!("serving toolchain {} at {}", t.toolchain.key, t.sysroot.display());
     }
-    let toolchains = installed.iter().map(|t| t.toolchain.clone()).collect();
+    let toolchains = toolchain::watch(installed.iter().map(|t| t.toolchain.clone()).collect());
     config::make_private_dir(&cfg.cache_dir)?;
     let (blobs, cap) = (cfg.cache_dir.join("blobs"), cfg.cache_gb << 30);
     let store = task::spawn_blocking(move || Store::open(blobs, cap)).await??;

@@ -10,7 +10,7 @@
 use crate::{
     protocol::PROTOCOL,
     sched::{self, Msg},
-    toolchain::{self, Toolchain},
+    toolchain::Toolchain,
 };
 use anyhow::{Result, bail};
 use compact_str::format_compact;
@@ -190,7 +190,7 @@ pub struct Member {
     pub subscriber: Subscriber,
     pub base: Path,
     pub name: ArcStr,
-    pub toolchains: Vec<Toolchain>,
+    pub toolchains: watch::Receiver<Vec<Toolchain>>,
     pub cache_gb: u64,
 }
 
@@ -281,7 +281,7 @@ async fn run_with(
     tx: mpsc::UnboundedSender<Msg>,
     listings: impl Stream<Item = GPooled<Vec<Path>>>,
 ) -> Result<()> {
-    let mut toolchains = toolchain::watch(m.toolchains.clone());
+    let mut toolchains = m.toolchains;
     let mut watching = true;
     let state = |load: &Load, toolchains: &[Toolchain]| BoxState {
         profile: load.profile.clone(),
@@ -474,12 +474,13 @@ mod test {
     -> Result<()> {
         let net = InternalOnly::new().await?;
         let base = Path::from("/farm");
+        let (installed, toolchains) = watch::channel(state(0, 0).toolchains);
         let member = |name: &str| Member {
             publisher: net.publisher().clone(),
             subscriber: net.subscriber().clone(),
             base: base.clone(),
             name: name.into(),
-            toolchains: state(0, 0).toolchains,
+            toolchains: toolchains.clone(),
             cache_gb: 64,
         };
         let load = |version, free| {
@@ -510,6 +511,10 @@ mod test {
         a_load.send(load(2, 5))?;
         let (_, s) = state_of("a", &mut b_msgs).await?;
         assert_eq!(s, state(2, 5), "the new version and its free tokens arrive together, the resolver down or not");
+        let updated = vec![Toolchain { key: "d h".into(), targets: vec!["h".into()] }];
+        installed.send(updated.clone())?;
+        let (_, s) = state_of("a", &mut b_msgs).await?;
+        assert_eq!(s, BoxState { toolchains: updated, ..state(2, 5) }, "a toolchain rustup changes is published");
         b_load.send(load(2, 5))?;
         loop {
             if state_of("b", &mut a_msgs).await?.1.version == 2 {

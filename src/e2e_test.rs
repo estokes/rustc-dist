@@ -465,12 +465,12 @@ async fn a_client_that_fails_to_connect_holds_up_no_other() -> Result<()> {
         let session = jobs.write_with_recipt(Value::from("connect")).await?.cast_to::<NPath>()?;
         let botched = b.subscriber.subscribe_nondurable_one(session, Some(Duration::from_secs(5))).await?;
         botched.write(Value::from("nonsense"));
-        let (outcome, events) = send(&b, &lib, &crates, &Hashes::default(), None).await?;
-        let Outcome::Exit { code: 0, .. } = outcome else { bail!("failed: {:?}", stderr(&events)) };
-        Ok::<_, anyhow::Error>(())
+        b.links.get(&b.jobs).await
     })
     .await
-    .context("a job waited behind the clients that failed to connect")??;
+    .context("a client waited behind those that failed to connect")??;
+    let (outcome, events) = send(&b, &lib, &crates, &Hashes::default(), None).await?;
+    let Outcome::Exit { code: 0, .. } = outcome else { bail!("failed: {:?}", stderr(&events)) };
     drop(b);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
